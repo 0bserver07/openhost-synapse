@@ -23,38 +23,34 @@ mkdir -p "$DATA_DIR"
 # Written once on first boot; thereafter managed by the admin UI.
 # ---------------------------------------------------------------------------
 if [ ! -f "$SETTINGS_FILE" ]; then
+    # Security default (issue #1): registration is CLOSED. The OpenHost owner is
+    # seeded as the sole admin below; everyone else joins by invitation token.
     cat > "$SETTINGS_FILE" <<'EOF'
 {
   "federation_enabled": false,
-  "open_registration": true
+  "open_registration": false
 }
 EOF
     echo "Created default settings: $SETTINGS_FILE"
 fi
 
-# Read current settings (use python3 which is available in the Synapse image)
-FEDERATION_ENABLED=$(python3 -c "
-import json, sys
-try:
-    with open('$SETTINGS_FILE') as f:
-        d = json.load(f)
-    print('true' if d.get('federation_enabled', False) else 'false')
-except Exception as e:
-    sys.stderr.write('Warning: could not read settings file: ' + str(e) + '\n')
-    print('false')
-")
-OPEN_REGISTRATION=$(python3 -c "
-import json, sys
-try:
-    with open('$SETTINGS_FILE') as f:
-        d = json.load(f)
-    print('true' if d.get('open_registration', True) else 'false')
-except Exception as e:
-    sys.stderr.write('Warning: could not read settings file: ' + str(e) + '\n')
-    print('true')
-")
+# Make our config module importable (it lives next to this script in /app).
+export PYTHONPATH="/app:${PYTHONPATH:-}"
 
-echo "Settings: federation_enabled=$FEDERATION_ENABLED open_registration=$OPEN_REGISTRATION"
+# Echo the effective settings. synapse_config.load_settings is the single source
+# of truth and fails loud on a malformed settings file rather than guessing.
+python3 -c "
+import sys
+from pathlib import Path
+from synapse_config import load_settings, ConfigError
+try:
+    s = load_settings(Path('$SETTINGS_FILE'))
+except ConfigError as e:
+    sys.stderr.write('FATAL: ' + str(e) + '\n')
+    sys.exit(1)
+print('Settings: federation_enabled=%s open_registration=%s'
+      % (str(s['federation_enabled']).lower(), str(s['open_registration']).lower()))
+"
 
 # Synapse's start.py hardcodes a few paths under /data (secret key files,
 # appservices glob).  If persistent storage is elsewhere, symlink individual
@@ -162,6 +158,15 @@ suppress_key_server_warning: true
 media_store_path: "$DATA_DIR/media_store"
 EOF
 
+    # Guarantee a registration_shared_secret so we can seed the owner admin on
+    # first boot even though open registration is off. `/start.py generate`
+    # normally writes one; if it didn't, add a strong random secret ourselves.
+    if ! grep -q "^registration_shared_secret:" "$DATA_DIR/homeserver.yaml"; then
+        SHARED_SECRET=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+        printf 'registration_shared_secret: "%s"\n' "$SHARED_SECRET" >> "$DATA_DIR/homeserver.yaml"
+        echo "Added registration_shared_secret for owner-admin seeding"
+    fi
+
     echo "Config generated successfully"
 else
     echo "Existing config found, updating public_baseurl and media_store_path"
@@ -178,92 +183,29 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Apply federation setting from openhost_settings.json
-# Use Python to reliably patch the YAML listener list and whitelist —
-# sed is fragile against Synapse's varied whitespace/quoting.
+# Apply federation + registration settings from openhost_settings.json.
+# synapse_config.apply_settings is the single source of truth (shared with the
+# admin UI) and is unit-tested. It patches the federation listener + domain
+# whitelist and the registration keys: closed by default, and invite-token
+# gated (registration_requires_token) when the owner opts others in.
 # ---------------------------------------------------------------------------
-python3 << PYEOF
-import re, sys
+python3 -c "
+import sys
+from pathlib import Path
+from synapse_config import load_settings, apply_settings, ConfigError
 
-path = "$DATA_DIR/homeserver.yaml"
-federation_enabled = "$FEDERATION_ENABLED" == "true"
-
+path = Path('$DATA_DIR/homeserver.yaml')
 try:
-    content = open(path).read()
-except OSError as e:
-    sys.stderr.write(f"Warning: could not read homeserver.yaml: {e}\n")
-    sys.exit(0)
+    settings = load_settings(Path('$SETTINGS_FILE'))
+    content = path.read_text()
+except (ConfigError, OSError) as e:
+    sys.stderr.write('FATAL: could not apply settings: ' + str(e) + '\n')
+    sys.exit(1)
 
-# ---- Listener names ----
-# Synapse generates listeners with a "names" list. We need to add or remove
-# "federation" from that list. Handle both inline-list and multi-line formats.
-def set_federation_listener(content, enabled):
-    # Match "- names: [client]" or "- names: [client, federation]" (with optional spaces)
-    # Also handle "names: [client]" without leading dash (inside a list item)
-    def replace_names(m):
-        prefix = m.group(1)  # everything before the list
-        names_str = m.group(2)
-        # Parse the names
-        names = [n.strip().strip("'\"") for n in names_str.split(",")]
-        names = [n for n in names if n and n not in ("client", "federation")]
-        names = ["client"]
-        if enabled:
-            names = ["client", "federation"]
-        return prefix + "[" + ", ".join(names) + "]"
-
-    # Match inline list format: names: [client] or names: [client, federation]
-    pattern = r'((?:- )?names:\s*\[)(client(?:,\s*federation)?)\]'
-    new_content = re.sub(pattern, replace_names, content)
-    if new_content != content:
-        return new_content
-
-    # If no match found and federation_enabled, try to find listener block and ensure federation
-    return content
-
-content = set_federation_listener(content, federation_enabled)
-
-# ---- federation_domain_whitelist ----
-# Remove any existing whitelist lines (and their comments)
-content = re.sub(r'\n# Federation disabled[^\n]*\n', '\n', content)
-content = re.sub(r'^federation_domain_whitelist:.*$', '', content, flags=re.MULTILINE)
-content = re.sub(r'\n{3,}', '\n\n', content)  # collapse excess blank lines
-
-if not federation_enabled:
-    content = content.rstrip() + "\n\n# Federation disabled — personal server.\nfederation_domain_whitelist: []\n"
-
-open(path, "w").write(content)
-if federation_enabled:
-    print("Federation listener enabled, whitelist restriction removed")
-else:
-    print("Federation listener client-only, whitelist blocks all federation")
-PYEOF
-
-# ---------------------------------------------------------------------------
-# Apply registration setting from openhost_settings.json
-# ---------------------------------------------------------------------------
-if [ "$OPEN_REGISTRATION" = "true" ]; then
-    if grep -q "^enable_registration:" "$DATA_DIR/homeserver.yaml"; then
-        sed -i "s|^enable_registration:.*|enable_registration: true|" "$DATA_DIR/homeserver.yaml"
-    else
-        echo "enable_registration: true" >> "$DATA_DIR/homeserver.yaml"
-    fi
-    if grep -q "^enable_registration_without_verification:" "$DATA_DIR/homeserver.yaml"; then
-        sed -i "s|^enable_registration_without_verification:.*|enable_registration_without_verification: true|" "$DATA_DIR/homeserver.yaml"
-    else
-        echo "enable_registration_without_verification: true" >> "$DATA_DIR/homeserver.yaml"
-    fi
-else
-    if grep -q "^enable_registration:" "$DATA_DIR/homeserver.yaml"; then
-        sed -i "s|^enable_registration:.*|enable_registration: false|" "$DATA_DIR/homeserver.yaml"
-    else
-        echo "enable_registration: false" >> "$DATA_DIR/homeserver.yaml"
-    fi
-    if grep -q "^enable_registration_without_verification:" "$DATA_DIR/homeserver.yaml"; then
-        sed -i "s|^enable_registration_without_verification:.*|enable_registration_without_verification: false|" "$DATA_DIR/homeserver.yaml"
-    else
-        echo "enable_registration_without_verification: false" >> "$DATA_DIR/homeserver.yaml"
-    fi
-fi
+path.write_text(apply_settings(content, settings))
+print('Applied settings: federation_enabled=%s open_registration=%s (invite-only when on)'
+      % (str(settings['federation_enabled']).lower(), str(settings['open_registration']).lower()))
+"
 
 # Always ensure relaxed rate limits (small personal server)
 if ! grep -q "^rc_login:" "$DATA_DIR/homeserver.yaml"; then
@@ -310,6 +252,34 @@ echo "Caddy started (PID $CADDY_PID)"
 OPENHOST_APP_DATA_DIR="$DATA_DIR" python3 /app/admin.py &
 ADMIN_PID=$!
 echo "Admin UI started (PID $ADMIN_PID)"
+
+# ---------------------------------------------------------------------------
+# Seed the OpenHost owner as the Synapse admin (issue #1).
+# Registration is closed, so without this a fresh server has no first account.
+# Synapse must be listening first, so wait for its client API, then seed once.
+# seed_admin.py is idempotent (no-op if the admin already exists) and fails
+# loud; we surface a non-fatal warning here so a seeding hiccup doesn't crash
+# the whole container, but the failure is still logged for the deploy to see.
+# ---------------------------------------------------------------------------
+(
+    # Wait up to ~60s for Synapse to answer the client API on port 8008.
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if curl -sf -o /dev/null "http://localhost:8008/_matrix/client/versions"; then
+            break
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ "$i" -ge 60 ]; then
+        echo "seed_admin: Synapse did not become ready within 60s; skipping seed this boot" >&2
+    else
+        OPENHOST_APP_DATA_DIR="$DATA_DIR" \
+        SYNAPSE_SERVER_NAME="$SERVER_NAME" \
+        python3 /app/seed_admin.py \
+            || echo "seed_admin: WARNING: admin seeding failed (see error above)" >&2
+    fi
+) &
 
 # Hand off to the official Synapse entrypoint
 echo "Starting Synapse..."

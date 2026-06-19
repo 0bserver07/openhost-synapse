@@ -2,7 +2,8 @@ Matrix Synapse homeserver for OpenHost. Runs as a single Docker container:
 
 - Synapse latest (Matrix homeserver for end-to-end encrypted communication)
 - Federation disabled by default (personal/team server use case)
-- Open registration enabled by default (no email verification required)
+- Registration **closed by default**; the OpenHost owner is seeded as the admin
+  on first boot, and anyone else joins by invitation token (issue #1)
 - SQLite database (no external database required)
 - Persistent data in OpenHost's app_data directory
 - Admin UI at `/_openhost/admin` for managing federation and registration
@@ -11,12 +12,13 @@ Matrix Synapse homeserver for OpenHost. Runs as a single Docker container:
 
 On first boot, the container:
 1. Generates a `homeserver.yaml` config with the server name derived from OpenHost environment variables (`<app_name>.<zone_domain>`, e.g. `synapse.andrew.host.imbue.com`)
-2. Generates signing keys
-3. Creates `openhost_settings.json` with default settings (federation disabled, open registration enabled)
+2. Generates signing keys and a `registration_shared_secret`
+3. Creates `openhost_settings.json` with default settings (federation disabled, registration closed)
 4. Applies settings from `openhost_settings.json` to `homeserver.yaml`
 5. Appends relaxed rate limits suitable for a small personal server
 6. Generates a Caddyfile with a `.well-known/matrix/client` response for client auto-discovery
 7. Starts Caddy (serves well-known, routes admin UI, rewrites Host from X-Forwarded-Host, proxies to Synapse on port 8008), the admin UI, and Synapse
+8. Once Synapse is up, seeds the OpenHost owner (`OPENHOST_OWNER_USERNAME`) as a server admin with a generated password, written to `admin_account.json` for retrieval from the admin UI (skipped if the admin already exists)
 
 On subsequent boots, `start.sh` patches `public_baseurl` and `media_store_path` and re-applies all settings from `openhost_settings.json`.
 
@@ -24,10 +26,11 @@ On subsequent boots, `start.sh` patches `public_baseurl` and `media_store_path` 
 
 Settings for federation and registration are managed via the admin UI at `/_openhost/admin` (e.g. `https://synapse.andrew.host.imbue.com/_openhost/admin`). This page is only accessible to authenticated OpenHost users (zone auth gates it).
 
-The UI has two toggles:
+The UI has two toggles plus the seeded owner-admin credentials:
 
-- **Open Registration** — allow anyone to create an account without an invitation
+- **Allow new accounts** — when on, registration is **invite-only**: new users need a registration token you issue (anonymous open signup is never enabled). Off by default.
 - **Federation** — allow this server to communicate with other Matrix homeservers
+- **Owner admin account** — the auto-seeded `@<owner>:<server>` credentials, shown until you sign in and change the password
 
 On save, the admin UI updates `openhost_settings.json` and patches `homeserver.yaml`. A restart of the app is required for the changes to take effect (Synapse's SIGHUP only reloads log config, not registration or federation settings).
 
@@ -35,7 +38,7 @@ Settings are stored in `$OPENHOST_APP_DATA_DIR/openhost_settings.json`:
 ```json
 {
   "federation_enabled": false,
-  "open_registration": true
+  "open_registration": false
 }
 ```
 
@@ -52,11 +55,24 @@ To enable federation, use the admin UI at `/_openhost/admin`.
 
 ## Registration
 
-Open registration is enabled by default. Anyone who can reach the Matrix client API can create an account without email verification.
+Registration is **closed by default** (issue #1). On first boot the OpenHost
+owner is seeded as a Synapse server admin so there is exactly one account to
+start from — no anonymous signup window.
 
-To disable registration, use the admin UI at `/_openhost/admin`.
+- **Admin account.** Derived from `OPENHOST_OWNER_USERNAME` (the handle the
+  OpenHost router injects, defaulting to `owner`); override with the
+  `SYNAPSE_ADMIN_USERNAME` env var. A random password is generated and written
+  to `$OPENHOST_APP_DATA_DIR/admin_account.json`, surfaced in the admin UI. Sign
+  in with a Matrix client and change it. Seeding is idempotent: on later boots,
+  if the admin already exists, nothing happens.
+- **Inviting others.** Turn on **Allow new accounts** in the admin UI. This does
+  *not* open anonymous registration — it requires a registration token
+  (`registration_requires_token`). Create tokens with the Synapse admin API
+  (`POST /_synapse/admin/v1/registration_tokens/new`) using the admin account,
+  and share a token with each person you invite.
 
-The first user to register can be promoted to admin via the Synapse admin API or by editing the database directly.
+If `OPENHOST_OWNER_USERNAME` (or the override) is not a valid Matrix localpart,
+seeding fails loudly rather than leaving the server with no admin.
 
 ## Deploying
 
@@ -75,6 +91,7 @@ Connect with any Matrix client (Element, FluffyChat, etc.) using your server URL
 All persistent data lives in `$OPENHOST_APP_DATA_DIR/`:
 - `homeserver.yaml` -- Synapse configuration (regenerated on first boot, patched on subsequent boots)
 - `openhost_settings.json` -- Admin UI settings (source of truth for federation and registration)
+- `admin_account.json` -- auto-seeded owner-admin credentials (mode 0600; change the password and you can delete this)
 - `*.signing.key` -- Signing keys (back these up; losing them breaks room continuity)
 - `homeserver.db` -- SQLite database (users, rooms, messages, etc.)
 - `media_store/` -- Uploaded media and thumbnails
@@ -100,19 +117,23 @@ All other paths (including `/_openhost/admin`) require OpenHost authentication.
 - SQLite database at `$OPENHOST_APP_DATA_DIR/homeserver.db`
 - Relaxed rate limits (`rc_login` set to 10/s with burst of 50)
 
-Settings applied on every boot from `openhost_settings.json`:
+Settings applied on every boot from `openhost_settings.json` (via the shared
+`synapse_config` module):
 - `public_baseurl` (updated to match the current domain)
 - `media_store_path` (pointed at persistent storage)
 - Federation listener and `federation_domain_whitelist` (from `federation_enabled` setting)
-- `enable_registration` and `enable_registration_without_verification` (from `open_registration` setting)
+- `enable_registration`, `enable_registration_without_verification`, and `registration_requires_token` (from `open_registration` setting — closed by default; invite-token-only when enabled)
 - Rate limits (appended if not present)
 
 To change federation or registration settings, use the admin UI. Direct edits to `homeserver.yaml` for these values will be overwritten on next boot.
 
 ## Files
 
-- `Dockerfile` -- extends the official Synapse image with Caddy and Flask for the admin UI
-- `start.sh` -- generates config on first boot, applies settings from `openhost_settings.json` on every boot, starts Caddy, admin UI, and Synapse
+- `Dockerfile` -- extends the official Synapse image with Caddy, curl, and Flask for the admin UI
+- `start.sh` -- generates config on first boot, applies settings on every boot, starts Caddy + admin UI + Synapse, and seeds the owner admin
+- `synapse_config.py` -- shared, unit-tested config logic (settings defaults, registration/federation patching, admin-account derivation)
+- `seed_admin.py` -- seeds the OpenHost owner as a Synapse admin on first boot (idempotent, fail-loud)
+- `test_synapse_config.py` -- unit tests for the config logic (`python3 -m unittest test_synapse_config`)
 - `Caddyfile.template` -- Caddy config template; routes `/_openhost/admin` to the admin UI and proxies everything else to Synapse
 - `admin.py` -- Flask app serving the admin UI on port 8009
 - `openhost.toml` -- OpenHost app manifest (2048 MB RAM, 2 CPU cores, app_data storage)

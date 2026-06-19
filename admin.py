@@ -4,108 +4,64 @@ OpenHost Synapse Admin UI
 
 Serves a simple web interface at /_openhost/admin for managing:
   - Federation (enable/disable)
-  - Open registration (enable/disable)
+  - Registration (closed by default; when enabled it is invite-only via tokens)
+  - Retrieving the auto-seeded owner-admin credentials (issue #1)
 
 Settings are persisted to openhost_settings.json in the Synapse data dir.
 On change, homeserver.yaml is patched and Synapse is sent SIGHUP to reload.
+
+The homeserver.yaml patching and settings defaults live in synapse_config, which
+is shared with start.sh and unit-tested — this module just calls into it.
 """
 
 import json
 import os
-import re
 import signal
-import sys
 from pathlib import Path
 
-from flask import Flask, redirect, render_template_string, request, url_for
+from flask import Flask, render_template_string, request
+
+from synapse_config import apply_settings as _apply_settings
+from synapse_config import default_settings
+from synapse_config import load_settings as _load_settings
 
 app = Flask(__name__)
 
 DATA_DIR = Path(os.environ.get("OPENHOST_APP_DATA_DIR", "/data"))
 SETTINGS_FILE = DATA_DIR / "openhost_settings.json"
 HOMESERVER_YAML = DATA_DIR / "homeserver.yaml"
-
-DEFAULTS = {
-    "federation_enabled": False,
-    "open_registration": True,
-}
+ADMIN_ACCOUNT_FILE = DATA_DIR / "admin_account.json"
 
 # ---------------------------------------------------------------------------
-# Settings helpers
+# Settings helpers (delegate to the shared, tested synapse_config module)
 # ---------------------------------------------------------------------------
 
 def load_settings() -> dict:
-    if SETTINGS_FILE.exists():
-        try:
-            data = json.loads(SETTINGS_FILE.read_text())
-            # Fill in any missing keys with defaults
-            return {**DEFAULTS, **data}
-        except (json.JSONDecodeError, OSError):
-            pass
-    return dict(DEFAULTS)
+    try:
+        return _load_settings(SETTINGS_FILE)
+    except Exception as exc:  # ConfigError or unexpected — fall back loudly in logs
+        app.logger.error("load_settings: %s", exc)
+        return default_settings()
 
 
 def save_settings(settings: dict) -> None:
     SETTINGS_FILE.write_text(json.dumps(settings, indent=2) + "\n")
 
 
+def load_admin_account() -> dict | None:
+    """Return the auto-seeded owner-admin credentials, if they exist."""
+    if not ADMIN_ACCOUNT_FILE.exists():
+        return None
+    try:
+        return json.loads(ADMIN_ACCOUNT_FILE.read_text())
+    except (json.JSONDecodeError, OSError) as exc:
+        app.logger.error("load_admin_account: %s", exc)
+        return None
+
+
 # ---------------------------------------------------------------------------
-# homeserver.yaml patching
+# homeserver.yaml patching (delegates to synapse_config.apply_settings)
 # ---------------------------------------------------------------------------
-
-def _set_yaml_bool(content: str, key: str, value: bool) -> str:
-    """Set a top-level boolean key in homeserver.yaml content."""
-    yaml_value = "true" if value else "false"
-    pattern = rf"^{re.escape(key)}:.*$"
-    replacement = f"{key}: {yaml_value}"
-    if re.search(pattern, content, flags=re.MULTILINE):
-        return re.sub(pattern, replacement, content, flags=re.MULTILINE)
-    # Key not present — append it
-    return content.rstrip() + f"\n{replacement}\n"
-
-
-def _patch_federation_listener(content: str, enabled: bool) -> str:
-    """
-    Add or remove 'federation' from the Synapse listener names list.
-    Handles the inline-list format: names: [client] / names: [client, federation]
-    """
-    def replace_names(m: re.Match) -> str:
-        prefix = m.group(1)
-        return prefix + "[client, federation]" if enabled else prefix + "[client]"
-
-    # Match: (optional dash + spaces) names: [(client)(, federation)?]
-    pattern = r"((?:-\s+)?names:\s*\[)client(?:,\s*federation)?\]"
-    new = re.sub(pattern, replace_names, content)
-    return new
-
-
-def _set_federation_domain_whitelist(content: str, enabled: bool) -> str:
-    """
-    When federation is disabled, ensure federation_domain_whitelist: []
-    When enabled, remove the whitelist restriction entirely.
-    """
-    pattern_simple = r"^federation_domain_whitelist:.*$"
-
-    # Remove existing whitelist line and its preceding comment
-    content = re.sub(r"\n# Federation disabled[^\n]*\n", "\n", content)
-    content = re.sub(pattern_simple, "", content, flags=re.MULTILINE)
-    # Collapse excess blank lines
-    content = re.sub(r"\n{3,}", "\n\n", content)
-
-    if not enabled:
-        content = content.rstrip() + (
-            "\n\n# Federation disabled — personal server.\n"
-            "federation_domain_whitelist: []\n"
-        )
-    return content
-
-
-def _patch_federation(content: str, enabled: bool) -> str:
-    """Patch both the listener list and the domain whitelist."""
-    content = _patch_federation_listener(content, enabled)
-    content = _set_federation_domain_whitelist(content, enabled)
-    return content
-
 
 def apply_settings_to_yaml(settings: dict) -> None:
     try:
@@ -114,16 +70,7 @@ def apply_settings_to_yaml(settings: dict) -> None:
         app.logger.error("apply_settings_to_yaml: could not read homeserver.yaml: %s", exc)
         raise
 
-    # Registration
-    content = _set_yaml_bool(content, "enable_registration", settings["open_registration"])
-    content = _set_yaml_bool(
-        content,
-        "enable_registration_without_verification",
-        settings["open_registration"],
-    )
-
-    # Federation
-    content = _patch_federation(content, settings["federation_enabled"])
+    content = _apply_settings(content, settings)
 
     try:
         HOMESERVER_YAML.write_text(content)
@@ -292,6 +239,18 @@ TEMPLATE = """<!DOCTYPE html>
       border: 1px solid #92400e;
       color: #fbbf24;
     }
+    .creds {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8125rem;
+      background: #0b0e14;
+      border: 1px solid #2d3348;
+      border-radius: 0.5rem;
+      padding: 0.75rem 1rem;
+      margin-top: 0.75rem;
+      word-break: break-all;
+      color: #cbd5e1;
+    }
+    .creds .label { color: #64748b; }
   </style>
 </head>
 <body>
@@ -306,12 +265,27 @@ TEMPLATE = """<!DOCTYPE html>
       <div class="alert alert-warning">{{ warning }}</div>
     {% endif %}
 
+    {% if admin_account %}
+      <div class="card">
+        <div class="setting-info">
+          <h2>Owner admin account</h2>
+          <p>Auto-created on first boot. Sign in with a Matrix client, then change this password.</p>
+        </div>
+        <div class="creds">
+          <div><span class="label">user:</span> {{ admin_account.user_id }}</div>
+          <div><span class="label">password:</span> {{ admin_account.password }}</div>
+        </div>
+      </div>
+    {% endif %}
+
     <form method="POST" action="/_openhost/admin/save">
       <div class="card">
         <div class="setting-row">
           <div class="setting-info">
-            <h2>Open Registration</h2>
-            <p>Allow anyone to create an account on this server without an invitation.</p>
+            <h2>Allow new accounts</h2>
+            <p>Off by default. When on, registration is invite-only: new users
+               need a registration token you issue. Anonymous open signup is
+               never enabled.</p>
           </div>
           <label class="toggle-label">
             <input type="checkbox" name="open_registration" value="1"
@@ -350,7 +324,13 @@ TEMPLATE = """<!DOCTYPE html>
 @app.route("/_openhost/admin")
 def index():
     settings = load_settings()
-    return render_template_string(TEMPLATE, settings=settings, message=None, warning=None)
+    return render_template_string(
+        TEMPLATE,
+        settings=settings,
+        admin_account=load_admin_account(),
+        message=None,
+        warning=None,
+    )
 
 
 @app.route("/_openhost/admin/save", methods=["POST"])
@@ -384,6 +364,7 @@ def save():
     return render_template_string(
         TEMPLATE,
         settings=settings,
+        admin_account=load_admin_account(),
         message="Settings saved. Restart the app to apply changes." if reloaded else None,
         warning=warning,
     )
